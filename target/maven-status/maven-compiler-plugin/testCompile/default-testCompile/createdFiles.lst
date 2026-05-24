@@ -1,0 +1,4 @@
+com\example\javadebugmcp\debug\ValueFormatterTest.class
+com\example\javadebugmcp\debug\DebugSessionManagerIntegrationTest.class
+com\example\javadebugmcp\debug\NewFeaturesIntegrationTest.class
+com\example\javadebugmcp\fixture\SampleDebuggee.class

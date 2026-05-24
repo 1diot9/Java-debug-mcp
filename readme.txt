@@ -1,0 +1,3 @@
+需要修改一下scripts/run-mcp.bat里的jdk17地址
+还有.mcp配置里的script脚本位置
+目前只支持windows
