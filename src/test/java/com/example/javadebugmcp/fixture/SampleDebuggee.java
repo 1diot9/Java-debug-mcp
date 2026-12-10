@@ -47,8 +47,18 @@ public final class SampleDebuggee {
     static String exercise(String input) {
         String stage1 = input.trim();
         String stage2 = stage1 + "-checked";
+        Object label = input;
+        String[] tags = {input, stage2};
         sink(stage2); // BREAKPOINT_EXERCISE
         return stage2;
+    }
+
+    static String choose(Object value) {
+        return "object";
+    }
+
+    static String choose(String value) {
+        return "string";
     }
 
     static void sink(String value) {

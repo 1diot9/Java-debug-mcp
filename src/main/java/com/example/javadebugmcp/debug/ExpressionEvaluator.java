@@ -53,6 +53,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -184,13 +185,16 @@ final class ExpressionEvaluator {
     private sealed interface EvaluationTarget permits ValueTarget, ClassTarget {
     }
 
-    private record ValueTarget(Value value) implements EvaluationTarget {
+    private record ValueTarget(Value value, String declaredType) implements EvaluationTarget {
+        ValueTarget(Value value) {
+            this(value, null);
+        }
     }
 
     private record ClassTarget(ReferenceType referenceType) implements EvaluationTarget {
     }
 
-    private record LookupResult(boolean found, Value value) {
+    private record LookupResult(boolean found, ValueTarget target) {
     }
 
     private static final class EvaluationContext {
@@ -200,6 +204,8 @@ final class ExpressionEvaluator {
         private final int invocationOptions;
         private StackFrame currentFrame;
         private final Map<String, LookupResult> locals = new HashMap<>();
+        private final Map<String, ReferenceType> resolvedClasses = new HashMap<>();
+        private final Set<String> missingClassCandidates = new HashSet<>();
 
         private EvaluationContext(VirtualMachine vm, ThreadReference thread, int frameIndex, int invocationOptions) {
             this.vm = vm;
@@ -219,6 +225,8 @@ final class ExpressionEvaluator {
         private void invalidateFrame() {
             currentFrame = null;
             locals.clear();
+            // Invoked target code may load a type that a previous lookup missed.
+            missingClassCandidates.clear();
         }
 
         private LookupResult resolveLocal(String name) throws IncompatibleThreadStateException {
@@ -235,7 +243,7 @@ final class ExpressionEvaluator {
             try {
                 LocalVariable variable = frame.visibleVariableByName(name);
                 if (variable != null) {
-                    return new LookupResult(true, frame.getValue(variable));
+                    return new LookupResult(true, new ValueTarget(frame.getValue(variable), variable.typeName()));
                 }
             } catch (AbsentInformationException ignored) {
             }
@@ -263,6 +271,10 @@ final class ExpressionEvaluator {
         }
 
         private ReferenceType resolveClass(String name) throws IncompatibleThreadStateException {
+            ReferenceType cached = resolvedClasses.get(name);
+            if (cached != null) {
+                return cached;
+            }
             LinkedHashSet<String> candidates = new LinkedHashSet<>();
             if (name.contains(".")) {
                 addClassCandidates(candidates, name);
@@ -288,10 +300,26 @@ final class ExpressionEvaluator {
             }
 
             for (String candidate : candidates) {
+                if (missingClassCandidates.contains(candidate)) {
+                    continue;
+                }
                 List<ReferenceType> matches = vm.classesByName(candidate);
                 if (!matches.isEmpty()) {
-                    return matches.get(0);
+                    ReferenceType resolved = matches.get(0);
+                    if (matches.size() > 1) {
+                        var loader = currentType().classLoader();
+                        List<ReferenceType> visible = loader == null
+                                ? matches.stream().filter(type -> type.classLoader() == null).toList()
+                                : loader.visibleClasses().stream().filter(matches::contains).toList();
+                        if (visible.size() != 1) {
+                            throw new IllegalArgumentException("Ambiguous class in the current frame: " + candidate);
+                        }
+                        resolved = visible.get(0);
+                    }
+                    resolvedClasses.put(name, resolved);
+                    return resolved;
                 }
+                missingClassCandidates.add(candidate);
             }
             return null;
         }
@@ -314,7 +342,7 @@ final class ExpressionEvaluator {
             if (index < 0 || index >= arguments.size()) {
                 return new LookupResult(false, null);
             }
-            return new LookupResult(true, arguments.get(index));
+            return new LookupResult(true, new ValueTarget(arguments.get(index), frame.location().method().argumentTypeNames().get(index)));
         }
     }
 
@@ -374,21 +402,21 @@ final class ExpressionEvaluator {
 
             LookupResult local = context.resolveLocal(name);
             if (local.found()) {
-                return new ValueTarget(local.value());
+                return local.target();
             }
 
             ObjectReference thisObject = context.thisObject();
             if (thisObject != null) {
                 Field instanceField = findField(thisObject.referenceType(), name, false);
                 if (instanceField != null) {
-                    return new ValueTarget(thisObject.getValue(instanceField));
+                    return new ValueTarget(thisObject.getValue(instanceField), instanceField.typeName());
                 }
             }
 
             ReferenceType currentType = context.currentType();
             Field staticField = findField(currentType, name, true);
             if (staticField != null) {
-                return new ValueTarget(currentType.getValue(staticField));
+                return new ValueTarget(currentType.getValue(staticField), staticField.typeName());
             }
 
             ReferenceType classReference = context.resolveClass(name);
@@ -400,6 +428,14 @@ final class ExpressionEvaluator {
 
         private EvaluationTarget evaluateMemberSelect(MemberSelectTree tree)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
+            if (tree.getIdentifier().contentEquals("class")) {
+                String typeName = typeNameFromTree(tree.getExpression());
+                ReferenceType type = context.resolveClass(typeName);
+                if (type == null) {
+                    throw new IllegalArgumentException("Class not loaded for class literal: " + typeName);
+                }
+                return new ValueTarget(type.classObject());
+            }
             try {
                 EvaluationTarget base = evaluate(tree.getExpression());
                 return accessMember(base, tree.getIdentifier().toString());
@@ -420,7 +456,7 @@ final class ExpressionEvaluator {
             }
             if (select instanceof MemberSelectTree memberSelectTree) {
                 EvaluationTarget target = evaluate(memberSelectTree.getExpression());
-                List<Value> arguments = evaluateArguments(tree.getArguments());
+                List<ValueTarget> arguments = evaluateArguments(tree.getArguments());
                 return new ValueTarget(invokeOnTarget(target, memberSelectTree.getIdentifier().toString(), arguments));
             }
             throw new IllegalArgumentException("Unsupported method invocation syntax");
@@ -471,7 +507,7 @@ final class ExpressionEvaluator {
             }
 
             String typeName = typeNameFromTree(tree.getIdentifier());
-            List<Value> arguments = evaluateArguments(tree.getArguments());
+            List<ValueTarget> arguments = evaluateArguments(tree.getArguments());
             return new ValueTarget(invokeConstructor(typeName, arguments));
         }
 
@@ -486,9 +522,6 @@ final class ExpressionEvaluator {
                 }
                 return new ValueTarget(conversion.value());
             }
-            if (value == null) {
-                return new ValueTarget(null);
-            }
             if (value instanceof PrimitiveValue) {
                 throw new IllegalArgumentException("Cannot cast primitive to reference type " + targetTypeName);
             }
@@ -496,10 +529,13 @@ final class ExpressionEvaluator {
             if (targetType == null) {
                 throw new IllegalArgumentException("Class not loaded for cast target: " + targetTypeName);
             }
+            if (value == null) {
+                return new ValueTarget(null, targetType.name());
+            }
             if (referenceDistance(((ObjectReference) value).referenceType(), targetType.name()) == null) {
                 throw new IllegalArgumentException("Value is not assignable to " + targetTypeName);
             }
-            return new ValueTarget(value);
+            return new ValueTarget(value, targetType.name());
         }
 
         private ValueTarget evaluateUnary(UnaryTree tree)
@@ -540,10 +576,8 @@ final class ExpressionEvaluator {
                 case MULTIPLY -> new ValueTarget(applyNumericBinary(left, right, tree.getKind()));
                 case DIVIDE -> new ValueTarget(applyNumericBinary(left, right, tree.getKind()));
                 case REMAINDER -> new ValueTarget(applyNumericBinary(left, right, tree.getKind()));
-                case LESS_THAN -> new ValueTarget(context.vm().mirrorOf(compareNumeric(left, right) < 0));
-                case LESS_THAN_EQUAL -> new ValueTarget(context.vm().mirrorOf(compareNumeric(left, right) <= 0));
-                case GREATER_THAN -> new ValueTarget(context.vm().mirrorOf(compareNumeric(left, right) > 0));
-                case GREATER_THAN_EQUAL -> new ValueTarget(context.vm().mirrorOf(compareNumeric(left, right) >= 0));
+                case LESS_THAN, LESS_THAN_EQUAL, GREATER_THAN, GREATER_THAN_EQUAL ->
+                        new ValueTarget(context.vm().mirrorOf(compareNumeric(left, right, tree.getKind())));
                 case EQUAL_TO -> new ValueTarget(context.vm().mirrorOf(equalsValue(left, right)));
                 case NOT_EQUAL_TO -> new ValueTarget(context.vm().mirrorOf(!equalsValue(left, right)));
                 default -> throw new IllegalArgumentException("Unsupported binary operator: " + tree.getKind());
@@ -591,7 +625,7 @@ final class ExpressionEvaluator {
             if (target instanceof ClassTarget classTarget) {
                 Field staticField = findField(classTarget.referenceType(), member, true);
                 if (staticField != null) {
-                    return new ValueTarget(classTarget.referenceType().getValue(staticField));
+                    return new ValueTarget(classTarget.referenceType().getValue(staticField), staticField.typeName());
                 }
                 ReferenceType nestedType = context.resolveNestedClass(classTarget.referenceType(), member);
                 if (nestedType != null) {
@@ -612,25 +646,25 @@ final class ExpressionEvaluator {
             }
             Field field = findField(objectReference.referenceType(), member, false);
             if (field != null) {
-                return new ValueTarget(objectReference.getValue(field));
+                return new ValueTarget(objectReference.getValue(field), field.typeName());
             }
             Field staticField = findField(objectReference.referenceType(), member, true);
             if (staticField != null) {
-                return new ValueTarget(objectReference.referenceType().getValue(staticField));
+                return new ValueTarget(objectReference.referenceType().getValue(staticField), staticField.typeName());
             }
             throw new IllegalArgumentException("Unknown member: " + objectReference.referenceType().name() + "." + member);
         }
 
-        private List<Value> evaluateArguments(List<? extends ExpressionTree> trees)
+        private List<ValueTarget> evaluateArguments(List<? extends ExpressionTree> trees)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
-            List<Value> values = new ArrayList<>(trees.size());
+            List<ValueTarget> values = new ArrayList<>(trees.size());
             for (ExpressionTree tree : trees) {
-                values.add(requireValue(evaluate(tree), "argument").value());
+                values.add(requireValue(evaluate(tree), "argument"));
             }
             return values;
         }
 
-        private Value invokeUnqualified(String methodName, List<Value> arguments)
+        private Value invokeUnqualified(String methodName, List<ValueTarget> arguments)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
             MethodSelection best = null;
 
@@ -646,7 +680,7 @@ final class ExpressionEvaluator {
             return invokeSelection(best, thisObject);
         }
 
-        private Value invokeOnTarget(EvaluationTarget target, String methodName, List<Value> arguments)
+        private Value invokeOnTarget(EvaluationTarget target, String methodName, List<ValueTarget> arguments)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
             if (target instanceof ClassTarget classTarget) {
                 MethodSelection selection = selectMethod(classTarget.referenceType(), methodName, true, arguments);
@@ -667,7 +701,7 @@ final class ExpressionEvaluator {
             return invokeSelection(selection, objectReference);
         }
 
-        private Value invokeConstructor(String typeName, List<Value> arguments)
+        private Value invokeConstructor(String typeName, List<ValueTarget> arguments)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
             ReferenceType referenceType = context.resolveClass(typeName);
             if (referenceType == null) {
@@ -722,23 +756,25 @@ final class ExpressionEvaluator {
             }
         }
 
-        private MethodSelection selectMethod(ReferenceType ownerType, String methodName, boolean staticInvocation, List<Value> arguments) {
-            MethodSelection best = null;
+        private MethodSelection selectMethod(ReferenceType ownerType, String methodName, boolean staticInvocation, List<ValueTarget> arguments)
+                throws IncompatibleThreadStateException {
+            List<MethodSelection> applicable = new ArrayList<>();
             for (Method method : ownerType.allMethods()) {
-                if (!Objects.equals(method.name(), methodName) || method.isStatic() != staticInvocation) {
+                if (!Objects.equals(method.name(), methodName) || method.isStatic() != staticInvocation || method.isBridge()) {
                     continue;
                 }
                 MethodSelection candidate = buildSelection(ownerType, method, arguments, staticInvocation);
                 if (candidate == null) {
                     continue;
                 }
-                best = betterSelection(best, candidate);
+                applicable.add(candidate);
             }
-            return best;
+            return bestSelection(applicable);
         }
 
-        private MethodSelection selectConstructor(ClassType ownerType, List<Value> arguments) {
-            MethodSelection best = null;
+        private MethodSelection selectConstructor(ClassType ownerType, List<ValueTarget> arguments)
+                throws IncompatibleThreadStateException {
+            List<MethodSelection> applicable = new ArrayList<>();
             for (Method method : ownerType.methods()) {
                 if (!method.isConstructor()) {
                     continue;
@@ -747,12 +783,24 @@ final class ExpressionEvaluator {
                 if (candidate == null) {
                     continue;
                 }
-                best = betterSelection(best, candidate);
+                applicable.add(candidate);
+            }
+            return bestSelection(applicable);
+        }
+
+        private MethodSelection bestSelection(List<MethodSelection> applicable) {
+            int lowestScore = applicable.stream().mapToInt(MethodSelection::score).min().orElse(Integer.MAX_VALUE);
+            MethodSelection best = null;
+            for (MethodSelection candidate : applicable) {
+                if (candidate.score() == lowestScore) {
+                    best = betterSelection(best, candidate);
+                }
             }
             return best;
         }
 
-        private MethodSelection buildSelection(ReferenceType ownerType, Method method, List<Value> arguments, boolean staticInvocation) {
+        private MethodSelection buildSelection(ReferenceType ownerType, Method method, List<ValueTarget> arguments, boolean staticInvocation)
+                throws IncompatibleThreadStateException {
             List<String> parameterTypes = method.argumentTypeNames();
             if (parameterTypes.size() != arguments.size()) {
                 return null;
@@ -858,15 +906,31 @@ final class ExpressionEvaluator {
             };
         }
 
-        private int compareNumeric(Value left, Value right) {
+        private boolean compareNumeric(Value left, Value right, Tree.Kind operator) {
             PrimitiveValue leftValue = requireNumericValue(left, "left operand");
             PrimitiveValue rightValue = requireNumericValue(right, "right operand");
             String typeName = binaryPromotionType(leftValue, rightValue);
-            return switch (typeName) {
-                case "double" -> Double.compare(leftValue.doubleValue(), rightValue.doubleValue());
-                case "float" -> Float.compare(leftValue.floatValue(), rightValue.floatValue());
-                case "long" -> Long.compare(leftValue.longValue(), rightValue.longValue());
-                default -> Integer.compare(toInt(leftValue), toInt(rightValue));
+            // Keep integer precision, including adjacent longs beyond 2^53.
+            // Java promotes the other operand to float before comparing with a float.
+            double a;
+            double b;
+            if ("float".equals(typeName)) {
+                a = leftValue.floatValue();
+                b = rightValue.floatValue();
+            } else if ("double".equals(typeName)) {
+                a = leftValue.doubleValue();
+                b = rightValue.doubleValue();
+            } else {
+                a = Long.compare(leftValue.longValue(), rightValue.longValue());
+                b = 0;
+            }
+            return switch (operator) {
+                case EQUAL_TO -> a == b;
+                case LESS_THAN -> a < b;
+                case LESS_THAN_EQUAL -> a <= b;
+                case GREATER_THAN -> a > b;
+                case GREATER_THAN_EQUAL -> a >= b;
+                default -> throw new IllegalArgumentException("Unsupported comparison: " + operator);
             };
         }
 
@@ -882,9 +946,28 @@ final class ExpressionEvaluator {
                         || "boolean".equals(primitiveTypeName((PrimitiveValue) right))) {
                     return requireBoolean(left, "left operand") == requireBoolean(right, "right operand");
                 }
-                return compareNumeric(left, right) == 0;
+                return compareNumeric(left, right, Tree.Kind.EQUAL_TO);
             }
             return ((ObjectReference) left).uniqueID() == ((ObjectReference) right).uniqueID();
+        }
+
+        private Conversion convertArgument(ValueTarget argument, String targetTypeName) throws IncompatibleThreadStateException {
+            Value value = argument.value();
+            String declared = argument.declaredType();
+            if (declared != null && !isPrimitiveType(declared)) {
+                if (declared.equals(targetTypeName)) {
+                    return new Conversion(value, 0);
+                }
+                if (isPrimitiveType(targetTypeName)) {
+                    return null;
+                }
+                if (value == null || !declared.equals(value.type().name())) {
+                    ReferenceType source = context.resolveClass(declared);
+                    Integer distance = source == null ? null : referenceDistance(source, targetTypeName);
+                    return distance == null ? null : new Conversion(value, distance);
+                }
+            }
+            return convertArgument(value, targetTypeName);
         }
 
         private Conversion convertArgument(Value value, String targetTypeName) {
@@ -926,11 +1009,23 @@ final class ExpressionEvaluator {
             if (Objects.equals(actualType.name(), targetTypeName)) {
                 return 0;
             }
-            if (actualType.name().endsWith("[]")) {
+            if (actualType instanceof InterfaceType && "java.lang.Object".equals(targetTypeName)) {
+                return 1;
+            }
+            if (actualType instanceof ArrayType arrayType) {
                 if ("java.lang.Object".equals(targetTypeName)
                         || "java.lang.Cloneable".equals(targetTypeName)
                         || "java.io.Serializable".equals(targetTypeName)) {
                     return 1;
+                }
+                if (targetTypeName.endsWith("[]")) {
+                    try {
+                        if (arrayType.componentType() instanceof ReferenceType component) {
+                            return referenceDistance(component, targetTypeName.substring(0, targetTypeName.length() - 2));
+                        }
+                    } catch (ClassNotLoadedException ignored) {
+                        // Identical array types were handled above.
+                    }
                 }
                 return null;
             }
@@ -982,7 +1077,7 @@ final class ExpressionEvaluator {
 
             ReferenceType stringType = context.resolveClass("java.lang.String");
             if (stringType != null) {
-                MethodSelection selection = selectMethod(stringType, "valueOf", true, List.of(value));
+                MethodSelection selection = selectMethod(stringType, "valueOf", true, List.of(new ValueTarget(value)));
                 if (selection != null) {
                     Value result = invokeSelection(selection, null);
                     if (result instanceof StringReference stringReference) {

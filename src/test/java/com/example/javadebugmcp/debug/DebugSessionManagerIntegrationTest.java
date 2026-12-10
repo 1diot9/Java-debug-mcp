@@ -132,6 +132,26 @@ class DebugSessionManagerIntegrationTest {
             }
             assertEquals(input + input, manager.evaluateExpression("input.trim() + input", null, 0).get("valuePreview"));
 
+            Map<String, String> expected = Map.ofEntries(
+                    Map.entry("Double.NaN == Double.NaN", "false"),
+                    Map.entry("Double.NaN != Double.NaN", "true"),
+                    Map.entry("Double.NaN > 0.0", "false"),
+                    Map.entry("0.0f <= Float.NaN", "false"),
+                    Map.entry("-0.0d == 0.0d", "true"),
+                    Map.entry("-0.0f < 0.0f", "false"),
+                    Map.entry("9007199254740993L > 9007199254740992L", "true"),
+                    Map.entry("16777217 == 16777216f", "true"),
+                    Map.entry("choose(label)", "object"),
+                    Map.entry("choose((String) label)", "string"),
+                    Map.entry("choose((Object) null)", "object"),
+                    Map.entry("java.lang.String.class.getName()", "java.lang.String"),
+                    Map.entry("java.util.Arrays.asList(tags).size()", "2"),
+                    Map.entry("new StringBuilder().append(input).toString()", input));
+            for (var example : expected.entrySet()) {
+                assertEquals(example.getValue(),
+                        manager.evaluateExpression(example.getKey(), null, 0).get("valuePreview"), example.getKey());
+            }
+
             manager.detach();
         } finally {
             process.destroy();

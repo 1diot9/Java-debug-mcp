@@ -1016,7 +1016,13 @@ public final class DebugSessionManager {
                 return "Stop on a breakpoint first, or pass threadId explicitly when multiple threads may be involved.";
             }
             if (detail.startsWith("Class not loaded")) {
-                return "The target type must already be loaded in the debuggee JVM before evaluation.";
+                return "Use the fully qualified name of a loaded target type. Source imports are unavailable; check the frame's actual package (e.g. javax.servlet vs jakarta.servlet).";
+            }
+            if (detail.startsWith("No applicable")) {
+                return "Check the parameter types and arity. Use explicit boxing or unboxing for primitive conversions and pass an existing compatible array for varargs.";
+            }
+            if (detail.startsWith("Ambiguous method invocation")) {
+                return "Cast reference arguments to the intended parameter types, including typed nulls such as (String) null.";
             }
             return null;
         }

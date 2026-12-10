@@ -82,6 +82,9 @@ final class DebugToolSpecifications {
                 support.spec("debug_evaluate_expression",
                         "Evaluate a Java expression in a suspended frame. Only a single Java expression is supported here, not statements, assignments, or lambdas. "
                                 + "Method invocations run inside the debuggee JVM and may execute target code. "
+                                + "For web requests, use the stopped request thread and the frameIndex from debug_get_stack. "
+                                + "Use fully qualified framework types (source imports are unavailable), e.g. context.getBean(org.springframework.web.servlet.DispatcherServlet.class). "
+                                + "Pass an existing array for varargs and explicitly box primitive arguments for Object parameters, e.g. Integer.valueOf(7). "
                                 + "If the target class has no local variable table, original parameter names may be unavailable; use synthetic argument aliases such as arg0, p0, or param0 in expressions. "
                                 + "Expression evaluation is serialized per suspended threadId; different suspended threadIds may evaluate concurrently. To avoid ambiguity, prefer passing threadId explicitly. "
                                 + "Set allowOtherThreads=true if the expression needs other target threads to run. This evaluation gets exclusive access among expression requests in the session. "

@@ -217,6 +217,10 @@ cmd /c scripts\run-mcp.bat
 - `instanceof`
 - 无本地变量表时通过 `argN/pN/paramN` 访问参数
 
+在 Web 请求断点上，使用已挂起的请求线程和 `debug_get_stack` 返回的 `frameIndex`。例如，控制器帧可用 `request.getParameterValues("tag")[0]`，Spring MVC 的 `DispatcherServlet.doDispatch` 帧可用 `mappedHandler.getHandler()`（在该局部变量已赋值后）。
+
+框架类型使用全限定名，例如 `context.getBean(org.springframework.web.servlet.DispatcherServlet.class)`。求值器可以读取已加载引用类型的类字面量。调用重载方法时，可用 `(Object) value` 或 `(String) null` 指明参数类型。对于接收 `Object` 的形参，基本类型请显式装箱，如 `Integer.valueOf(7)`。可变参数请传入已有的兼容数组，如 `java.util.Arrays.asList(request.getParameterValues("tag"))`。
+
 并发语义：
 - 同一个暂停 `threadId` 上的表达式会串行执行
 - 不同暂停 `threadId` 上的表达式可以并发执行
