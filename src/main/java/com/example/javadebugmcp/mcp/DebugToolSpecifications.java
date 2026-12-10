@@ -84,7 +84,8 @@ final class DebugToolSpecifications {
                                 + "Method invocations run inside the debuggee JVM and may execute target code. "
                                 + "If the target class has no local variable table, original parameter names may be unavailable; use synthetic argument aliases such as arg0, p0, or param0 in expressions. "
                                 + "Expression evaluation is serialized per suspended threadId; different suspended threadIds may evaluate concurrently. To avoid ambiguity, prefer passing threadId explicitly. "
-                                + "Set allowOtherThreads=true when the expression may involve multi-threaded operations (caches, network calls, locks) to avoid deadlocks caused by single-threaded invocation mode.",
+                                + "Set allowOtherThreads=true if the expression needs other target threads to run. This evaluation gets exclusive access among expression requests in the session. "
+                                + "timeoutMs includes waiting for access. A method already running in the target may continue after timeout.",
                         support.schema("expression", "string", true, "threadId", "string", false, "frameIndex", "integer", false,
                                 "timeoutMs", "integer", false, "allowOtherThreads", "boolean", false),
                         arguments -> debugSessionManager.evaluateExpression(

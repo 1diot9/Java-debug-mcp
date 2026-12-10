@@ -123,6 +123,15 @@ class DebugSessionManagerIntegrationTest {
             assertEquals("int", sum.get("typeName"));
             assertEquals("5", sum.get("valuePreview"));
 
+            assertEquals("false", manager.evaluateExpression("input.equals(null)", null, 0).get("valuePreview"));
+            String call = "trace(\"r\").concat(trace(\"a\"))";
+            for (int index = 0; index < 2; index++) {
+                assertEquals("ra", manager.evaluateExpression(call, null, 0).get("valuePreview"));
+                assertEquals("ra".repeat(index + 1),
+                        manager.evaluateExpression("evaluationTrace", null, 0).get("valuePreview"));
+            }
+            assertEquals(input + input, manager.evaluateExpression("input.trim() + input", null, 0).get("valuePreview"));
+
             manager.detach();
         } finally {
             process.destroy();
@@ -407,6 +416,43 @@ class DebugSessionManagerIntegrationTest {
         }
     }
 
+    @Test
+    void waitingEvaluationTimesOutWithoutRunningAndDetachReleasesBlockedInvocation() throws Exception {
+        int port = randomPort();
+        Process process = startDebuggee(port);
+        ExecutorService requests = Executors.newSingleThreadExecutor();
+        try {
+            waitForReady(process);
+            DebugSessionManager manager = new DebugSessionManager();
+            manager.attach("127.0.0.1", port, 5000);
+            int line = findMarkerLine("src/test/java/com/example/javadebugmcp/fixture/SampleDebuggee.java",
+                    "sink(stage2); // BREAKPOINT_EXERCISE");
+            manager.setBreakpoint("com.example.javadebugmcp.fixture.SampleDebuggee", line, "EVENT_THREAD");
+            String id = manager.resume(10000).get("threadId").toString();
+            BufferedReader output = process.inputReader();
+            Future<?> blocked = requests.submit(() -> manager.evaluateExpression("awaitTestSignal()", id, 0));
+            waitForLine(process, output, "WAITING_FOR_SIGNAL");
+
+            IllegalStateException timeout = assertThrows(IllegalStateException.class,
+                    () -> manager.evaluateExpression("trace(\"late\")", id, 0, 100, false));
+            assertTrue(timeout.getMessage().contains("timed out"));
+            process.getOutputStream().write(42);
+            process.getOutputStream().flush();
+            blocked.get(5, TimeUnit.SECONDS);
+            assertEquals("", manager.evaluateExpression("evaluationTrace", id, 0).get("valuePreview"));
+
+            Future<?> timedOut = requests.submit(() -> manager.evaluateExpression("awaitTestSignal()", id, 0, 600, false));
+            waitForLine(process, output, "WAITING_FOR_SIGNAL");
+            assertTrue(assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> timedOut.get(5, TimeUnit.SECONDS)).getCause().getMessage().contains("timed out"));
+            assertEquals("disconnected", requests.submit(manager::detach).get(5, TimeUnit.SECONDS).get("status"));
+        } finally {
+            process.destroyForcibly();
+            process.waitFor(5, TimeUnit.SECONDS);
+            requests.shutdownNow();
+        }
+    }
+
     private static Process startDebuggee(int port) throws IOException {
         String javaHome = System.getProperty("java.home");
         Path javaBin = Path.of(javaHome, "bin", "java.exe");
@@ -423,6 +469,10 @@ class DebugSessionManagerIntegrationTest {
 
     private static void waitForReady(Process process) throws Exception {
         BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+        waitForLine(process, reader, "READY");
+    }
+
+    private static void waitForLine(Process process, BufferedReader reader, String expected) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
         while (System.nanoTime() < deadline) {
             if (!process.isAlive()) {
@@ -430,14 +480,14 @@ class DebugSessionManagerIntegrationTest {
             }
             if (reader.ready()) {
                 String line = reader.readLine();
-                if ("READY".equals(line)) {
+                if (expected.equals(line)) {
                     return;
                 }
             } else {
                 Thread.sleep(50L);
             }
         }
-        throw new IllegalStateException("timed out waiting for debuggee readiness");
+        throw new IllegalStateException("timed out waiting for debuggee output: " + expected);
     }
 
     private static long runConcurrentEvaluations(

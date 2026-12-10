@@ -51,20 +51,25 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class DebugSessionManager {
     private static final long DEFAULT_EVALUATION_TIMEOUT_MS = 30_000;
-    private static final ExecutorService EVALUATION_EXECUTOR = Executors.newCachedThreadPool(runnable -> {
+    private static final ExecutorService EVALUATION_EXECUTOR = new ThreadPoolExecutor(
+            0, 16, 60, TimeUnit.SECONDS, new SynchronousQueue<>(), runnable -> {
         Thread thread = new Thread(runnable);
         thread.setDaemon(true);
         thread.setName("expr-eval-" + thread.getId());
@@ -74,7 +79,7 @@ public final class DebugSessionManager {
     private final Object monitor = new Object();
     private DebugSession session;
 
-    public Map<String, Object> attach(String host, int port, int timeoutMs)
+    public synchronized Map<String, Object> attach(String host, int port, int timeoutMs)
             throws IOException, IllegalConnectorArgumentsException {
         detachIfPresent();
         AttachingConnector connector = socketConnector();
@@ -95,7 +100,7 @@ public final class DebugSessionManager {
         return newSession.describe();
     }
 
-    public Map<String, Object> detach() throws IOException {
+    public synchronized Map<String, Object> detach() throws IOException {
         DebugSession existing = currentSession(false);
         if (existing == null) {
             return Map.of("status", "disconnected");
@@ -185,18 +190,19 @@ public final class DebugSessionManager {
             long timeoutMs, boolean allowOtherThreads)
             throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
         long effectiveTimeout = timeoutMs > 0 ? timeoutMs : DEFAULT_EVALUATION_TIMEOUT_MS;
-        CompletableFuture<Map<String, Object>> future = CompletableFuture.supplyAsync(() -> {
-            try {
-                return currentSession(true).evaluateExpression(expression, threadId, frameIndex, allowOtherThreads);
-            } catch (RuntimeException exception) {
-                throw exception;
-            } catch (Exception exception) {
-                throw new CompletionException(exception);
-            }
-        }, EVALUATION_EXECUTOR);
+        DebugSession target = currentSession(true);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        Future<Map<String, Object>> future;
+        try {
+            future = EVALUATION_EXECUTOR.submit(() ->
+                    target.evaluateExpression(expression, threadId, frameIndex, allowOtherThreads, cancelled));
+        } catch (RejectedExecutionException exception) {
+            throw new IllegalStateException("Expression evaluation is busy. Retry when another evaluation finishes.", exception);
+        }
         try {
             return future.get(effectiveTimeout, TimeUnit.MILLISECONDS);
         } catch (TimeoutException exception) {
+            cancelled.set(true);
             future.cancel(true);
             String hint = allowOtherThreads
                     ? ""
@@ -208,9 +214,6 @@ public final class DebugSessionManager {
                             + hint + " Expression: " + expression);
         } catch (ExecutionException exception) {
             Throwable cause = exception.getCause();
-            if (cause instanceof CompletionException completionException && completionException.getCause() != null) {
-                cause = completionException.getCause();
-            }
             if (cause instanceof IncompatibleThreadStateException typed) throw typed;
             if (cause instanceof InvalidTypeException typed) throw typed;
             if (cause instanceof ClassNotLoadedException typed) throw typed;
@@ -218,6 +221,8 @@ public final class DebugSessionManager {
             if (cause instanceof RuntimeException typed) throw typed;
             throw new IllegalStateException("Expression evaluation failed", cause);
         } catch (InterruptedException exception) {
+            cancelled.set(true);
+            future.cancel(true);
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Expression evaluation interrupted");
         }
@@ -306,6 +311,7 @@ public final class DebugSessionManager {
         private final int port;
         private final int timeoutMs;
         private final ObjectHandleRegistry objectHandleRegistry = new ObjectHandleRegistry();
+        private final ExpressionEvaluator expressionEvaluator = new ExpressionEvaluator();
         // ConcurrentHashMap：事件泵线程与MCP请求线程并发访问安全
         private final Map<String, com.example.javadebugmcp.debug.ManagedBreakpoint> breakpoints = new ConcurrentHashMap<>();
         private final Map<String, com.example.javadebugmcp.debug.ManagedMethodBreakpoint> methodBreakpoints = new ConcurrentHashMap<>();
@@ -315,7 +321,7 @@ public final class DebugSessionManager {
         private int eventCounter;
         private final Object stateLock = new Object();
         private final ReentrantReadWriteLock evaluationLifecycleLock = new ReentrantReadWriteLock(true);
-        private final Map<Long, ReentrantLock> evaluationThreadLocks = new ConcurrentHashMap<>();
+        private final Map<Long, ThreadEvaluationLock> evaluationThreadLocks = new LinkedHashMap<>();
         private volatile com.example.javadebugmcp.debug.SessionState state = com.example.javadebugmcp.debug.SessionState.ATTACHED;
         private volatile com.example.javadebugmcp.debug.StopEventData lastStopEvent;
         private volatile ThreadReference activeThread;
@@ -585,34 +591,51 @@ public final class DebugSessionManager {
         }
 
         private Map<String, Object> evaluateExpression(String expression, String threadId, int frameIndex,
-                boolean allowOtherThreads)
-                throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
-            ThreadReference thread = resolveThread(threadId);
-            ReentrantLock threadLock = evaluationThreadLock(thread);
-            lockEvaluation(thread, threadLock);
+                boolean allowOtherThreads, AtomicBoolean cancelled)
+                throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException,
+                InterruptedException {
+            Lock lifecycle = allowOtherThreads ? evaluationLifecycleLock.writeLock() : evaluationLifecycleLock.readLock();
+            lifecycle.lockInterruptibly();
             try {
                 ensureOpen();
-                if (!thread.isSuspended()) {
-                    throw new IllegalStateException("Thread is not suspended");
-                }
-                if (frameIndex < 0) {
-                    throw new IllegalArgumentException("frameIndex must be >= 0");
-                }
-                if (frameIndex >= thread.frameCount()) {
-                    throw new IllegalArgumentException("frameIndex out of range: " + frameIndex);
-                }
+                ThreadReference thread = resolveThread(threadId);
+                long id = thread.uniqueID();
+                ThreadEvaluationLock entry = retainEvaluationLock(id);
                 try {
-                    int invocationOptions = allowOtherThreads ? 0 : ObjectReference.INVOKE_SINGLE_THREADED;
-                    return ExpressionEvaluator.evaluate(vm, thread, frameIndex, objectHandleRegistry, expression, invocationOptions);
-                } catch (IllegalArgumentException | IllegalStateException exception) {
-                    throw expressionFailure("Expression evaluation", expression, exception.getMessage(), exception);
-                } catch (InvalidTypeException | ClassNotLoadedException exception) {
-                    throw expressionFailure("Expression evaluation", expression, exception.getMessage(), exception);
-                } catch (InvocationException exception) {
-                    throw expressionFailure("Expression evaluation", expression, describeInvocationFailure(exception), exception);
+                    entry.lock.lockInterruptibly();
+                    try {
+                        if (cancelled.get()) {
+                            throw new InterruptedException("Expression evaluation cancelled");
+                        }
+                        return evaluateOnThread(expression, thread, frameIndex, allowOtherThreads);
+                    } finally {
+                        entry.lock.unlock();
+                    }
+                } finally {
+                    releaseEvaluationLock(id, entry);
                 }
             } finally {
-                unlockEvaluation(thread, threadLock);
+                lifecycle.unlock();
+            }
+        }
+
+        private Map<String, Object> evaluateOnThread(String expression, ThreadReference thread, int frameIndex,
+                boolean allowOtherThreads)
+                throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
+            ensureOpen();
+            if (!thread.isSuspended()) {
+                throw new IllegalStateException("Thread is not suspended");
+            }
+            if (frameIndex < 0 || frameIndex >= thread.frameCount()) {
+                throw new IllegalArgumentException("frameIndex out of range: " + frameIndex);
+            }
+            try {
+                int invocationOptions = allowOtherThreads ? 0 : ObjectReference.INVOKE_SINGLE_THREADED;
+                return expressionEvaluator.evaluate(vm, thread, frameIndex, objectHandleRegistry, expression, invocationOptions);
+            } catch (IllegalArgumentException | IllegalStateException | InvalidTypeException | ClassNotLoadedException exception) {
+                throw expressionFailure("Expression evaluation", expression, exception.getMessage(), exception);
+            } catch (InvocationException exception) {
+                throw expressionFailure("Expression evaluation", expression, describeInvocationFailure(exception), exception);
             }
         }
 
@@ -621,19 +644,21 @@ public final class DebugSessionManager {
             ObjectReference reference = objectHandleRegistry.get(objectHandleId);
             if (reference instanceof ArrayReference arrayReference) {
                 List<Map<String, Object>> elements = new ArrayList<>();
-                int limit = Math.min(maxFields, arrayReference.length());
+                int length = arrayReference.length();
+                int limit = Math.min(Math.max(0, maxFields), length);
+                List<Value> values = limit == 0 ? List.of() : arrayReference.getValues(0, limit);
                 for (int index = 0; index < limit; index++) {
                     Map<String, Object> element = new LinkedHashMap<>();
                     element.put("index", index);
-                    element.putAll(ValueFormatter.formatValue(arrayReference.getValue(index), objectHandleRegistry));
+                    element.putAll(ValueFormatter.formatValue(values.get(index), objectHandleRegistry));
                     elements.add(element);
                 }
                 return Map.of(
                         "objectHandleId", objectHandleId,
                         "typeName", arrayReference.referenceType().name(),
-                        "length", arrayReference.length(),
+                        "length", length,
                         "elements", elements,
-                        "truncated", arrayReference.length() > limit
+                        "truncated", length > limit
                 );
             }
             return ValueFormatter.inspectObject(reference, objectHandleRegistry, maxFields);
@@ -689,16 +714,18 @@ public final class DebugSessionManager {
         }
 
         private void close() throws IOException {
-            lockSessionMutation();
+            // Disposing the transport also releases workers stuck in a target invocation.
+            closed = true;
             try {
-                closed = true;
-                try {
-                    vm.dispose();
-                } catch (RuntimeException ignored) {
+                vm.dispose();
+            } catch (com.sun.jdi.VMDisconnectedException ignored) {
+            } finally {
+                synchronized (stateLock) {
+                    if (nextStopFuture != null) {
+                        nextStopFuture.complete(com.example.javadebugmcp.debug.StopEventData.terminal());
+                    }
                 }
                 objectHandleRegistry.clear();
-            } finally {
-                unlockSessionMutation();
             }
         }
 
@@ -942,7 +969,7 @@ public final class DebugSessionManager {
                 String usage)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
             try {
-                return ExpressionEvaluator.evaluateValue(vm, thread, frameIndex, expression,
+                return expressionEvaluator.evaluateValue(vm, thread, frameIndex, expression,
                         ObjectReference.INVOKE_SINGLE_THREADED);
             } catch (IllegalArgumentException | IllegalStateException exception) {
                 throw expressionFailure(usage, expression, exception.getMessage(), exception);
@@ -1415,23 +1442,20 @@ public final class DebugSessionManager {
             }
         }
 
-        private ReentrantLock evaluationThreadLock(ThreadReference thread) {
-            return evaluationThreadLocks.computeIfAbsent(thread.uniqueID(), ignored -> new ReentrantLock(true));
+        private static final class ThreadEvaluationLock {
+            final ReentrantLock lock = new ReentrantLock(true);
+            int users;
         }
 
-        private void lockEvaluation(ThreadReference thread, ReentrantLock threadLock) {
-            evaluationLifecycleLock.readLock().lock();
-            threadLock.lock();
+        private synchronized ThreadEvaluationLock retainEvaluationLock(long id) {
+            ThreadEvaluationLock entry = evaluationThreadLocks.computeIfAbsent(id, ignored -> new ThreadEvaluationLock());
+            entry.users++;
+            return entry;
         }
 
-        private void unlockEvaluation(ThreadReference thread, ReentrantLock threadLock) {
-            try {
-                threadLock.unlock();
-            } finally {
-                evaluationLifecycleLock.readLock().unlock();
-                if (!threadLock.isLocked() && !threadLock.hasQueuedThreads()) {
-                    evaluationThreadLocks.remove(thread.uniqueID(), threadLock);
-                }
+        private synchronized void releaseEvaluationLock(long id, ThreadEvaluationLock entry) {
+            if (--entry.users == 0) {
+                evaluationThreadLocks.remove(id);
             }
         }
 

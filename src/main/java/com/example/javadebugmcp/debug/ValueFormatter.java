@@ -16,6 +16,7 @@ import com.sun.jdi.StringReference;
 import com.sun.jdi.Value;
 
 import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.Map;
 
 public final class ValueFormatter {
@@ -74,19 +75,15 @@ public final class ValueFormatter {
         result.put("uniqueId", reference.uniqueID());
 
         var fields = reference.referenceType().allFields();
-        var fieldValues = reference.getValues(fields);
+        var visibleFields = fields.subList(0, Math.min(fields.size(), Math.max(0, maxFields)));
+        var fieldValues = reference.getValues(visibleFields);
         var items = new java.util.ArrayList<Map<String, Object>>();
-        int count = 0;
-        for (Field field : fields) {
-            if (count >= maxFields) {
-                break;
-            }
+        for (Field field : visibleFields) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("fieldName", field.name());
             item.put("type", field.typeName());
             item.putAll(formatValue(fieldValues.get(field), handleRegistry));
             items.add(item);
-            count++;
         }
         result.put("fields", items);
         result.put("truncated", fields.size() > maxFields);
@@ -100,16 +97,17 @@ public final class ValueFormatter {
 
     public static final class ObjectHandleRegistry {
         private final Map<String, ObjectReference> handles = new LinkedHashMap<>();
+        private final Map<ObjectReference, String> handlesByReference = new HashMap<>();
         private long nextId = 1L;
 
         public synchronized String put(ObjectReference reference) {
-            for (Map.Entry<String, ObjectReference> entry : handles.entrySet()) {
-                if (entry.getValue().equals(reference)) {
-                    return entry.getKey();
-                }
+            String existing = handlesByReference.get(reference);
+            if (existing != null) {
+                return existing;
             }
             String handle = "obj-" + nextId++;
             handles.put(handle, reference);
+            handlesByReference.put(reference, handle);
             return handle;
         }
 
@@ -123,6 +121,7 @@ public final class ValueFormatter {
 
         public synchronized void clear() {
             handles.clear();
+            handlesByReference.clear();
             nextId = 1L;
         }
     }

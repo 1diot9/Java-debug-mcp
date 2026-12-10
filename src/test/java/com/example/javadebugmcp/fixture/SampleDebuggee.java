@@ -1,6 +1,18 @@
 package com.example.javadebugmcp.fixture;
 
 public final class SampleDebuggee {
+    static String evaluationTrace = "";
+
+    static String trace(String marker) {
+        evaluationTrace += marker;
+        return marker;
+    }
+
+    static int awaitTestSignal() throws java.io.IOException {
+        System.out.println("WAITING_FOR_SIGNAL");
+        return System.in.read();
+    }
+
     private SampleDebuggee() {
     }
 

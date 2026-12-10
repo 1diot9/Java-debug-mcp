@@ -52,6 +52,7 @@ import javax.tools.ToolProvider;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,10 +62,11 @@ import java.util.Objects;
 import java.util.Set;
 
 final class ExpressionEvaluator {
-    private ExpressionEvaluator() {
-    }
+    private static final int MAX_CACHED_EXPRESSIONS = 128;
+    private static final int MAX_CACHEABLE_LENGTH = 4096;
+    private final Map<String, ExpressionTree> parsedExpressions = new LinkedHashMap<>(16, 0.75f, true);
 
-    static Map<String, Object> evaluate(
+    Map<String, Object> evaluate(
             VirtualMachine vm,
             ThreadReference thread,
             int frameIndex,
@@ -82,7 +84,7 @@ final class ExpressionEvaluator {
         return result;
     }
 
-    static Value evaluateValue(
+    Value evaluateValue(
             VirtualMachine vm,
             ThreadReference thread,
             int frameIndex,
@@ -97,12 +99,32 @@ final class ExpressionEvaluator {
         }
 
         EvaluationContext context = new EvaluationContext(vm, thread, frameIndex, invocationOptions);
-        ExpressionTree tree = parseExpression(expression);
+        ExpressionTree tree = parsedExpression(expression);
         EvaluationTarget target = new Evaluator(context).evaluate(tree);
         if (!(target instanceof ValueTarget valueTarget)) {
             throw new IllegalArgumentException("Expression did not resolve to a value");
         }
         return valueTarget.value();
+    }
+
+    private ExpressionTree parsedExpression(String expression) {
+        if (expression.length() > MAX_CACHEABLE_LENGTH) {
+            return parseExpression(expression);
+        }
+        synchronized (parsedExpressions) {
+            ExpressionTree cached = parsedExpressions.get(expression);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        ExpressionTree parsed = parseExpression(expression);
+        synchronized (parsedExpressions) {
+            parsedExpressions.put(expression, parsed);
+            if (parsedExpressions.size() > MAX_CACHED_EXPRESSIONS) {
+                parsedExpressions.remove(parsedExpressions.keySet().iterator().next());
+            }
+        }
+        return parsed;
     }
 
     private static ExpressionTree parseExpression(String expression) {
@@ -176,6 +198,8 @@ final class ExpressionEvaluator {
         private final ThreadReference thread;
         private final int frameIndex;
         private final int invocationOptions;
+        private StackFrame currentFrame;
+        private final Map<String, LookupResult> locals = new HashMap<>();
 
         private EvaluationContext(VirtualMachine vm, ThreadReference thread, int frameIndex, int invocationOptions) {
             this.vm = vm;
@@ -185,27 +209,37 @@ final class ExpressionEvaluator {
         }
 
         private StackFrame frame() throws IncompatibleThreadStateException {
-            if (!thread.isSuspended()) {
-                throw new IllegalStateException("Thread is not suspended");
+            if (currentFrame == null) {
+                currentFrame = thread.frame(frameIndex);
             }
-            return thread.frame(frameIndex);
+            return currentFrame;
+        }
+
+        // JDI invalidates stack frames when an invocation resumes the target thread.
+        private void invalidateFrame() {
+            currentFrame = null;
+            locals.clear();
         }
 
         private LookupResult resolveLocal(String name) throws IncompatibleThreadStateException {
+            LookupResult result = locals.get(name);
+            if (result == null) {
+                result = readLocal(name);
+                locals.put(name, result);
+            }
+            return result;
+        }
+
+        private LookupResult readLocal(String name) throws IncompatibleThreadStateException {
             StackFrame frame = frame();
             try {
-                for (LocalVariable variable : frame.visibleVariables()) {
-                    if (Objects.equals(variable.name(), name)) {
-                        return new LookupResult(true, frame.getValue(variable));
-                    }
+                LocalVariable variable = frame.visibleVariableByName(name);
+                if (variable != null) {
+                    return new LookupResult(true, frame.getValue(variable));
                 }
             } catch (AbsentInformationException ignored) {
             }
-            LookupResult argument = resolveArgumentAlias(frame, name);
-            if (argument.found()) {
-                return argument;
-            }
-            return new LookupResult(false, null);
+            return resolveArgumentAlias(frame, name);
         }
 
         private ObjectReference thisObject() throws IncompatibleThreadStateException {
@@ -380,13 +414,13 @@ final class ExpressionEvaluator {
 
         private ValueTarget evaluateMethodInvocation(MethodInvocationTree tree)
                 throws IncompatibleThreadStateException, InvalidTypeException, ClassNotLoadedException, InvocationException {
-            List<Value> arguments = evaluateArguments(tree.getArguments());
             ExpressionTree select = tree.getMethodSelect();
             if (select instanceof IdentifierTree identifierTree) {
-                return new ValueTarget(invokeUnqualified(identifierTree.getName().toString(), arguments));
+                return new ValueTarget(invokeUnqualified(identifierTree.getName().toString(), evaluateArguments(tree.getArguments())));
             }
             if (select instanceof MemberSelectTree memberSelectTree) {
                 EvaluationTarget target = evaluate(memberSelectTree.getExpression());
+                List<Value> arguments = evaluateArguments(tree.getArguments());
                 return new ValueTarget(invokeOnTarget(target, memberSelectTree.getIdentifier().toString(), arguments));
             }
             throw new IllegalArgumentException("Unsupported method invocation syntax");
@@ -655,6 +689,7 @@ final class ExpressionEvaluator {
             }
 
             try {
+                context.invalidateFrame();
                 return classType.newInstance(
                         context.thread(),
                         constructor.method(),
@@ -668,6 +703,7 @@ final class ExpressionEvaluator {
         private Value invokeSelection(MethodSelection selection, ObjectReference receiver)
                 throws InvalidTypeException, ClassNotLoadedException, IncompatibleThreadStateException, InvocationException {
             try {
+                context.invalidateFrame();
                 if (selection.staticInvocation()) {
                     if (selection.ownerType() instanceof ClassType classType) {
                         return classType.invokeMethod(context.thread(), selection.method(), selection.arguments(), context.invocationOptions);
@@ -735,7 +771,8 @@ final class ExpressionEvaluator {
                 Integer declaringTypeDistance = referenceDistance(ownerType, method.declaringType().name());
                 score += declaringTypeDistance == null ? 100 : declaringTypeDistance;
             }
-            return new MethodSelection(ownerType, method, List.copyOf(convertedArguments), score, staticInvocation);
+            // JDI represents a Java null argument with a null entry.
+            return new MethodSelection(ownerType, method, convertedArguments, score, staticInvocation);
         }
 
         private MethodSelection betterSelection(MethodSelection existing, MethodSelection candidate) {
